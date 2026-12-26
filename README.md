@@ -7,14 +7,12 @@ TVBox 自动分析更新直播源仓库，供小米电视（192.168.31.93）使�
 TVBox 直播地址填：
 
 ```text
-https://gh-proxy.org/https://raw.githubusercontent.com/mark-zhaofei/tv-live/main/live.txt
+https://gh-proxy.org/https://raw.githubusercontent.com/mark-zhaofei/tv-live/main/live.txt?v=4k
 ```
 
-电视无需代理、无需 root、无需常开电脑，也不必随源变更修改配置。`gh-proxy.org` 仅用于绕过 `raw.githubusercontent.com` 的直连限制，备用镜像：
+电视无需代理、无需 root、无需常开电脑，也不必随源变更修改配置。`gh-proxy.org` 仅用于绕过 `raw.githubusercontent.com` 的直连限制；末尾 `?v=4k` 用于绕过镜像站缓存，保证及时拿到 GitHub 上的最新清单。
 
-```text
-https://ghproxy.net/https://raw.githubusercontent.com/mark-zhaofei/tv-live/main/live.txt
-```
+> 备用镜像 `ghproxy.net` 电脑端可访问，但电视端实测拉取超时，不建议切换。
 
 ## 自动分析与更新机制
 
