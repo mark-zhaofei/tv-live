@@ -33,7 +33,7 @@ MAX_CANDIDATES_PER_CHANNEL = 8
 MIN_W, MIN_H = 1280, 720
 MIN_4K_W, MIN_4K_H = 3840, 2160
 MAX_4K_CHANNELS = 12
-MISS_LIMIT = 2
+MISS_LIMIT = 6
 
 UPSTREAMS = [
     "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.txt",
