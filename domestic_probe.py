@@ -28,10 +28,16 @@ UPSTREAMS = [
     ('guovin_gd', 'https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.txt'),
 ]
 
-# 优先信任的国内运营商 / 官方 CDN 域名
-PREFERRED_HOSTS = (
-    'chinamobile.com', 'cmvideo.cn', 'mgtv.com', 'cztv.com', 'hebtv.com',
-    'kan0512.com', 'kwimgs.com', '118138.xyz', 'jdshipin.com',
+# 家里宽带为中国移动（陕西西安，同网直连移动 CDN 最稳）
+# 第一优先：移动自有 CDN / 咪咕同网
+MOBILE_HOSTS = (
+    'chinamobile.com', 'cmvideo.cn', '139.com',
+)
+# 第二优先：电信/联通等运营商 IPTV 与省级广电官方 CDN
+PREFERRED_HOSTS = MOBILE_HOSTS + (
+    'bestv.cn', 'chinaunicom.com', 'unicom', 'chinatelecom.com', 'ctcc',
+    'mgtv.com', 'cztv.com', 'nmtv.cn', 'hebtv.com', 'kan0512.com',
+    'zohi.tv', 'kwimgs.com', '118138.xyz', 'jdshipin.com',
 )
 
 # 已知海外转发 IP 段（Actions 海外测活常保留，国内访问必然卡顿）
@@ -162,8 +168,15 @@ def main():
     if QUICK:
         items = {k: v for k, v in items.items()
                  if any(h in k[1] for h in PREFERRED_HOSTS) or not re.match(r'https?://\d+\.\d+\.\d+\.\d+', k[1])}
-    # 移动 CDN / 官方源优先实测，确保核心线路第一时间产出
-    ordered = sorted(items.items(), key=lambda it: 0 if any(h in it[0][1] for h in PREFERRED_HOSTS) else 1)
+    # 同网移动 CDN 最优先，其次运营商/广电官方 CDN，最后第三方国内线路
+    def tier(it):
+        u = it[0][1]
+        if any(h in u for h in MOBILE_HOSTS):
+            return 0
+        if any(h in u for h in PREFERRED_HOSTS):
+            return 1
+        return 2
+    ordered = sorted(items.items(), key=tier)
     print(f'[probe] {len(ordered)} candidate URLs (domestic network)', flush=True)
     result = []
     done = 0

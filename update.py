@@ -71,6 +71,21 @@ TRUSTED = {
 }
 
 
+# 家里宽带为中国移动（陕西西安）：同网移动 CDN 优先，其次运营商/广电官方，最后第三方
+def cdn_tier(u):
+    if any(h in u for h in ('chinamobile.com', 'cmvideo.cn', '139.com')):
+        return 0
+    if any(h in u for h in ('bestv.cn', 'chinaunicom.com', 'unicom', 'chinatelecom.com',
+                            'mgtv.com', 'cztv.com', 'nmtv.cn', 'hebtv.com',
+                            'kan0512.com', 'zohi.tv')):
+        return 1
+    return 2
+
+
+def rank_key(r):
+    return (cdn_tier(r['url']), -r['margin'], -r['h'], r['bitrate'])
+
+
 def parse_txt(text):
     result = {g: [] for g in GROUPS}
     group = None
@@ -225,8 +240,7 @@ def main():
     for grp in ("央视", "卫视", "港澳台"):
         lines = []
         for name, _ in base[grp]:
-            rs = sorted(pool.get((grp, name), []),
-                        key=lambda x: (-x["margin"], -x["h"], x["bitrate"]))
+            rs = sorted(pool.get((grp, name), []), key=rank_key)
             if not rs:
                 continue  # 无国内实测达标线路，宁缺毋滥
             urls = list(dict.fromkeys(r["url"] for r in rs))[:MAX_URLS]
@@ -237,7 +251,7 @@ def main():
         for (kg, kn), rs in pool.items():
             if kg != grp or kn in known:
                 continue
-            rs = sorted(rs, key=lambda x: (-x["margin"], -x["h"], x["bitrate"]))
+            rs = sorted(rs, key=rank_key)
             urls = list(dict.fromkeys(r["url"] for r in rs))[:MAX_URLS]
             lines.append(kn + "," + "#".join(urls))
             known.add(kn)
@@ -252,7 +266,7 @@ def main():
     lines_4k = []
     seen_4k = set()
     for r in sorted([r for k, rs in pool.items() if k[0] == "4K" for r in rs],
-                    key=lambda x: -x["margin"]):
+                    key=rank_key):
         if r["url"] in seen_4k:
             continue
         seen_4k.add(r["url"])
