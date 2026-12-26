@@ -1,53 +1,38 @@
 #!/usr/bin/env python3
-"""TVBox 直播源自动分析与更新引擎。
+"""TVBox 直播源生成器（国内实测准入版）。
 
-每 2 小时由 GitHub Actions 运行，输出 live.txt / state.json / UPDATE_LOG.md。
+唯一准入证据：quality.json —— 由 domestic_probe.py 在国内网络环境实测产出，
+且经 verify_lowconc.py 低并发复核（移动 CDN 高并发会限速误判）。
+准入条件：分辨率 >=720P 且分片吞吐余量 >=1.5x。
 
-分析维度（规避海外 runner 对国内线路的探测误杀）：
-  1. 上游国内测活证据：Guovin/iptv-api 每日在国内测活，出现在当日 result.txt 中的线路视为存活；
-  2. 分辨率证据：ffprobe 明确 <720P 的直接淘汰，>=1080P / >=720P 加分，探测超时只降权不淘汰；
-  3. 连续失效淘汰：基线线路若连续 MISS_LIMIT 次未出现在上游测活结果中，自动淘汰；
-  4. 质量评分：上游存活 > 高分辨率 > 历史实测 > 共识次数，每频道取前 MAX_URLS 条互备。
-
-保护机制：
-  - 上游拉取失败时直接退出（不覆盖 live.txt）；
-  - 每频道至少保留 1 条线路，频道数不得少于基线 52 个。
+海外 GitHub Actions 绝不做任何国内线路探测、存活判定或排序加权，
+避免把海外能通、国内卡顿的转发线路顶到首选。
 """
-import concurrent.futures
 import json
 import os
 import re
-import subprocess
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 BASELINE = os.path.join(BASE, "baseline.txt")
+QUALITY = os.path.join(BASE, "quality.json")
 OUTPUT = os.path.join(BASE, "live.txt")
-STATE = os.path.join(BASE, "state.json")
+CANDIDATES = os.path.join(BASE, "candidates.txt")
 LOG = os.path.join(BASE, "UPDATE_LOG.md")
 
-GROUPS = ["央视", "卫视", "港澳台", "4K"]
+GROUPS = ["央视", "卫视", "港澳台", "4K", "咪咕体育"]
 MAX_URLS = 4
-MAX_CANDIDATES_PER_CHANNEL = 8
+MIN_MARGIN = 1.5
 MIN_W, MIN_H = 1280, 720
 MIN_4K_W, MIN_4K_H = 3840, 2160
-MAX_4K_CHANNELS = 12
-MISS_LIMIT = 6
+MAX_MG_CHANNELS = 24
 
 UPSTREAMS = [
-    "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.txt",
-]
-UPSTREAM_GROUP_MAP = {
-    "央视频道": "央视",
-    "卫视频道": "卫视",
-    "港·澳·台": "港澳台",
-}
-# 4K 专用上游，用于自动发现新的真 4K 线路
-UPSTREAMS_4K = [
     "https://raw.githubusercontent.com/yeyinghai/livecr/master/live.m3u",
-    "https://raw.githubusercontent.com/ballplayer11/iptv-sources/main/cn_all_status.m3u8",
     "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.txt",
+    "https://raw.githubusercontent.com/ballplayer11/iptv-sources/main/cn_all_status.m3u8",
+    "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.txt",
 ]
 
 ALIASES = {
@@ -62,11 +47,28 @@ ALIASES = {
     "东森洋片": ["东森洋片", "东森洋片台"],
     "民视影剧台": ["民视影剧台", "民视影剧"],
 }
-
 SUFFIX_RE = re.compile(
     r"(高清|超清|蓝光|标清|频道|直播|4K|1080P|720P|HD|SD|\(.*?\)|（.*?）)", re.I
 )
 CCTV_RE = re.compile(r"^(CCTV-\d+\+?)", re.I)
+
+# 已抽帧确认台标的官方/可信源归属；上游错标一律以此为准
+TRUSTED = {
+    'ali-m-l.cztv.com/channels/lantian/channel001/1080p.m3u8': ('浙江卫视',),
+    'hlsal-ldvt.qing.mgtv.com': ('湖南卫视',),
+    'txmov2.a.kwimgs.com': ('湖南卫视',),
+    '120.224.84.170:8085': ('山东卫视',),
+    'event.pull.hebtv.com/live/live101.m3u8': ('河北卫视4K',),
+    'live.zohi.tv/video/s10001-fztv-3': ('东南卫视',),
+    'play1-qk.nmtv.cn': ('内蒙古卫视',),
+    'bp-resource-dfl.bestv.cn': ('东方卫视',),
+    'pili-live-hls-zdzz-tv.zzxwcm.cn': ('西藏卫视',),
+    'dbiptv.sn.chinamobile.com/PLTV/88888890/224/3221226984': ('CCTV·风云足球',),
+    'srs.iyb983.cn': ('延边卫视',),
+    'hrtv.118138.xyz/hr/5rCR6KeG5b2x5Ymn': ('民视影剧台',),
+    'hrtv.118138.xyz/hr/5Lic5qOu5rSL54mH': ('东森洋片',),
+    'tylive.kan0512.com/norecord/csztv4k_4k.m3u8': ('苏州4K',),
+}
 
 
 def parse_txt(text):
@@ -83,26 +85,10 @@ def parse_txt(text):
         if group is None or ",http" not in line:
             continue
         name, urls = line.split(",", 1)
-        name = name.strip()
         ulist = [u.strip() for u in urls.split("#") if u.strip().startswith("http")]
-        if name and ulist:
-            result[group].append((name, ulist))
+        if name.strip() and ulist:
+            result[group].append((name.strip(), ulist))
     return result
-
-
-def load_baseline():
-    with open(BASELINE, encoding="utf-8") as f:
-        return parse_txt(f.read())
-
-
-def load_state():
-    if os.path.exists(STATE):
-        try:
-            with open(STATE, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
 
 
 def canon_map(base):
@@ -131,258 +117,187 @@ def normalize_name(name, cmap):
     return cmap.get(s2.lower())
 
 
-def fetch(url, timeout=25):
+def fetch(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
 
 
-def probe(url):
-    try:
-        p = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-probesize", "400000",
-                "-analyzeduration", "1500000", "-show_entries", "stream=width,height",
-                "-of", "csv=p=0", url,
-            ],
-            capture_output=True, text=True, timeout=7,
-        )
-        if p.returncode == 0:
-            for line in p.stdout.splitlines():
-                m = re.match(r"(\d+),(\d+)", line.strip())
-                if m:
-                    return int(m.group(1)), int(m.group(2))
-    except Exception:
-        pass
-    return 0, 0
-
-
-def iter_entries(text):
-    """同时兼容 TVBox TXT 逗号格式与 M3U/#EXTINF 格式，产出 (组名, 频道名, [url])"""
-    group = None
-    pending = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("#EXTINF"):
-            pending = line.rsplit(",", 1)[-1].strip() if "," in line else ""
-            continue
-        if line.endswith(",#genre#"):
-            group = line.split(",", 1)[0].strip()
-            pending = ""
-            continue
-        if ",http" in line:
-            name, urls = line.split(",", 1)
-            yield group, name.strip(), [
-                u.strip() for u in urls.split("#") if u.strip().startswith("http")
-            ]
-            pending = ""
-        elif line.startswith("http") and pending:
-            yield group, pending, [line]
-            pending = ""
-
-
-def collect_upstream(cmap):
-    """返回 ({(grp, canonical): [url]}, 上游全部存活 URL 集合, {4K频道名: [url]})"""
-    pool = {}
-    pool_4k = {}
-    alive = set()
-    ok_any = False
-    for url in UPSTREAMS + UPSTREAMS_4K:
+def collect_candidates():
+    urls = []
+    for u in UPSTREAMS:
         try:
-            text = fetch(url)
-            ok_any = True
-            print(f"[upstream] ok {url} ({len(text)} bytes)")
+            text = fetch(u)
+            print(f"[candidates] ok {u} ({len(text)} bytes)")
         except Exception as e:
-            print(f"[upstream] skip {url}: {e}")
+            print(f"[candidates] skip {u}: {e}")
             continue
-        is_4k_src = url in UPSTREAMS_4K
-        for group, name, ulist in iter_entries(text):
-            for u in ulist:
-                alive.add(u)
-            if is_4k_src:
-                if any(k in name for k in ("4K", "8K", "超高清")):
-                    bucket = pool_4k.setdefault(name, [])
-                    for u in ulist:
-                        if u not in bucket:
-                            bucket.append(u)
+        name, group = "", ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.startswith("#EXTINF"):
+                name = line.rsplit(",", 1)[-1].strip()
                 continue
-            mapped_group = next(
-                (v for k, v in UPSTREAM_GROUP_MAP.items() if group and k in group), None
-            )
-            if mapped_group is None:
+            if line.endswith(",#genre#"):
+                group = line.split(",", 1)[0]
+                name = ""
                 continue
-            canonical = normalize_name(name, cmap)
-            if canonical is None:
+            if line.startswith("http"):
+                u_ = line
+            elif ",http" in line:
+                n, us = line.split(",", 1)
+                name = n.strip()
+                u_ = us.split("#")[0].strip()
+            else:
                 continue
-            bucket = pool.setdefault((mapped_group, canonical), [])
-            for u in ulist:
-                if u not in bucket:
-                    bucket.append(u)
-    if not ok_any:
-        raise RuntimeError("all upstream sources failed")
-    return pool, alive, pool_4k
-
-
-def score_url(u, in_up, in_base, miss, res):
-    w, h = res
-    s = 0
-    if in_up:
-        s += 50
-    if in_base:
-        s += 20
-    if w >= 1920 and h >= 1080:
-        s += 25
-    elif w >= MIN_W and h >= MIN_H:
-        s += 15
-    elif h == 0:
-        s -= 20  # 未验证，降权但保留
-    s -= 12 * min(miss, 3)
-    return s
+            if u_.startswith("http") and any(
+                k in (name + group) for k in ("CCTV", "卫视", "翡翠", "明珠", "TVB", "东森", "民视", "台视", "4K")
+            ):
+                urls.append(f"{name or '未命名'},{u_}")
+    seen, uniq = set(), []
+    for line in urls:
+        u = line.split(",", 1)[1]
+        if u not in seen:
+            seen.add(u)
+            uniq.append(line)
+    with open(CANDIDATES, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(uniq[:3000]) + "\n")
+    print(f"[candidates] saved {min(len(uniq), 3000)} unique URLs")
 
 
 def main():
-    base = load_baseline()
-    state = load_state()
+    if not os.path.exists(QUALITY):
+        raise RuntimeError("quality.json missing: run domestic_probe.py on a domestic network first")
+    with open(QUALITY, encoding="utf-8") as f:
+        q = json.load(f)
+    records = [r for r in q.get("records", [])
+               if r.get("w", 0) >= MIN_W and r.get("h", 0) >= MIN_H
+               and r.get("margin", 0) >= MIN_MARGIN]
+    print(f"[quality] domestic verified {len(records)} URLs ({q.get('generated_at')})")
+    if not records:
+        raise RuntimeError("no domestic verified URL in quality.json, abort")
+
+    with open(BASELINE, encoding="utf-8") as f:
+        base = parse_txt(f.read())
     cmap = canon_map(base)
-    pool, alive, pool_4k = collect_upstream(cmap)
 
-    candidates = {}
-    for grp in GROUPS:
-        if grp == "4K":
+    pool = {}
+    mg_pool = []
+    for r in records:
+        name, u = r["name"], r["url"]
+        # 咪咕匿名体育线路（已抽帧确认）：单独归入咪咕体育分组
+        if 'zteres.sn.chinamobile.com' in u and ('咪咕直播-' in name or '咪咕4K-' in name):
+            if r["w"] >= MIN_4K_W and r["h"] >= MIN_4K_H:
+                pool.setdefault(("4K", '咪咕4K-2' if '15686' in u else '咪咕4K-1'), []).append(r)
+            else:
+                mg_pool.append(r)
             continue
-        for name, base_urls in base[grp]:
-            key = (grp, name)
-            seen = set()
-            ordered = []
-            for u in pool.get(key, []) + base_urls:
-                if u not in seen:
-                    seen.add(u)
-                    ordered.append(u)
-            candidates[key] = ordered[: MAX_CANDIDATES_PER_CHANNEL + len(base_urls)]
-
-    # 4K 候选：基线 4K 线路 + 4K 专用上游
-    base_4k_urls = [u for _, urls in base["4K"] for u in urls]
-    extra_4k = [u for urls in pool_4k.values() for u in urls]
-    to_probe = list(dict.fromkeys(
-        [u for urls in candidates.values() for u in urls] + base_4k_urls + extra_4k
-    ))
-    print(f"[probe] {len(to_probe)} total candidate URLs")
-    res_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        futures = {ex.submit(probe, u): u for u in to_probe}
-        for fut in concurrent.futures.as_completed(futures):
-            u = futures[fut]
-            res_map[u] = fut.result()
+        trusted_name = None
+        for host, names in TRUSTED.items():
+            if host in u:
+                trusted_name = names[0]
+                break
+        if trusted_name:
+            canonical = normalize_name(trusted_name, cmap) or trusted_name
+        else:
+            # 未确认台标的线路不作为央视/卫视主频道（上游错标普遍）
+            continue
+        if r["w"] >= MIN_4K_W and r["h"] >= MIN_4K_H:
+            key = ("4K", canonical)
+        else:
+            grp = next((g for g in ("央视", "卫视", "港澳台")
+                        if any(canonical == n for n, _ in base[g])), None)
+            if grp is None:
+                if trusted_name:
+                    grp = ("央视" if "CCTV" in trusted_name or "中央" in trusted_name
+                           else "港澳台" if any(k in trusted_name for k in ("翡翠", "明珠", "TVB", "东森", "民视", "台视"))
+                           else "卫视")
+                else:
+                    continue
+            key = (grp, canonical)
+        pool.setdefault(key, []).append(r)
 
     out = []
-    total_channels = total_urls = dropped = lowres = promoted = 0
-    base_urls_all = {u for chs in base.values() for _, urls in chs for u in urls}
+    total_channels = total_urls = 0
     now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
-    new_state = {}
+    covered = []
 
-    for grp in GROUPS:
-        if grp == "4K":
-            continue
-        out.append(grp + ",#genre#")
-        for name, base_urls in base[grp]:
-            ranked = []
-            for u in candidates[(grp, name)]:
-                w, h = res_map.get(u, (0, 0))
-                if h > 0 and (w < MIN_W or h < MIN_H):
-                    lowres += 1
-                    continue
-                in_up = u in alive
-                in_base = u in base_urls_all
-                rec = state.get(u, {})
-                miss = int(rec.get("miss", 0))
-                if in_base and not in_up and miss >= MISS_LIMIT:
-                    dropped += 1
-                    continue
-                sc = score_url(u, in_up, in_base, miss, (w, h))
-                ranked.append((sc, u, in_up, in_base, w, h))
-                new_state[u] = {
-                    "miss": 0 if in_up else miss + 1,
-                    "last_seen": now if in_up else rec.get("last_seen", now),
-                }
-            ranked.sort(key=lambda x: (-x[0], x[1]))
-            urls = []
-            for _, u, in_up, in_base, w, h in ranked:
-                if u and u not in urls:
-                    urls.append(u)
-                if len(urls) >= MAX_URLS:
-                    break
-            if not urls:
-                urls = list(base_urls[:1])
-            promoted += sum(1 for u in urls if u not in base_urls_all)
-            out.append(name + "," + "#".join(urls))
-            total_channels += 1
-            total_urls += len(urls)
-
-    # 4K 分组：严格只收实测 >=3840x2160 的线路；基线已国内实测、海外探测超时者保留
-    out.append("4K,#genre#")
-    used_4k = set()
-    for name, base_urls in base["4K"]:
-        urls = []
-        for u in base_urls:
-            w, h = res_map.get(u, (0, 0))
-            if (w >= MIN_4K_W and h >= MIN_4K_H) or h == 0:
-                urls.append(u)
-        if urls:
-            urls = urls[:2]
-            out.append(name + "," + "#".join(urls))
-            total_channels += 1
-            total_urls += len(urls)
-            used_4k.update(urls)
-
-    # 自动发现上游新增的真 4K 线路
-    discovered = []
-    for name, urls in pool_4k.items():
-        for u in urls:
-            if u in used_4k:
+    for grp in ("央视", "卫视", "港澳台"):
+        lines = []
+        for name, _ in base[grp]:
+            rs = sorted(pool.get((grp, name), []),
+                        key=lambda x: (-x["margin"], -x["h"], x["bitrate"]))
+            if not rs:
+                continue  # 无国内实测达标线路，宁缺毋滥
+            urls = list(dict.fromkeys(r["url"] for r in rs))[:MAX_URLS]
+            lines.append(name + "," + "#".join(urls))
+            covered.append((grp, name))
+        # 补充可信来源中新增、基线未收录的频道（如移动 IPTV 官方 CCTV·风云足球）
+        known = {n for n, _ in base[grp]}
+        for (kg, kn), rs in pool.items():
+            if kg != grp or kn in known:
                 continue
-            w, h = res_map.get(u, (0, 0))
-            if w >= MIN_4K_W and h >= MIN_4K_H and u in alive:
-                discovered.append((name, u))
-                used_4k.add(u)
-    by_name = {}
-    for name, u in discovered:
-        by_name.setdefault(name, []).append(u)
-    slots = max(0, MAX_4K_CHANNELS - len(base["4K"]))
-    for name, urls in list(by_name.items())[:slots]:
-        urls = urls[:2]
-        out.append(name + "," + "#".join(urls))
-        total_channels += 1
-        total_urls += len(urls)
-        promoted += len(urls)
+            rs = sorted(rs, key=lambda x: (-x["margin"], -x["h"], x["bitrate"]))
+            urls = list(dict.fromkeys(r["url"] for r in rs))[:MAX_URLS]
+            lines.append(kn + "," + "#".join(urls))
+            known.add(kn)
+            covered.append((grp, kn))
+        if lines:
+            out.append(grp + ",#genre#")
+            out.extend(lines)
+            total_channels += len(lines)
+            total_urls += sum(len(l.split(",", 1)[1].split("#")) for l in lines)
 
-    base_count = sum(len(v) for v in base.values())
-    if total_channels < base_count:
-        raise RuntimeError(f"channels {total_channels} < baseline {base_count}, abort")
+    # 4K 分组：只收国内实测 >=3840x2160 且余量达标的线路
+    lines_4k = []
+    seen_4k = set()
+    for r in sorted([r for k, rs in pool.items() if k[0] == "4K" for r in rs],
+                    key=lambda x: -x["margin"]):
+        if r["url"] in seen_4k:
+            continue
+        seen_4k.add(r["url"])
+        nm = '咪咕4K-2' if '15686' in r['url'] else ('咪咕4K-1' if '5180' in r['url'] else r['name'])
+        if nm in ('咪咕4K-1', '咪咕4K-2'):
+            lines_4k.append(f'{nm},{r["url"]}')
+        else:
+            lines_4k.append(f'{r["name"]},{r["url"]}')
+    if lines_4k:
+        out.append("4K,#genre#")
+        out.extend(lines_4k[:MAX_MG_CHANNELS])
+        total_channels += len(lines_4k[:MAX_MG_CHANNELS])
+        total_urls += len(lines_4k[:MAX_MG_CHANNELS])
+
+    # 咪咕体育分组：30+ 条实测高余量 1080P 线路
+    lines_mg = []
+    for i, r in enumerate(sorted(mg_pool, key=lambda x: -x["margin"])[:MAX_MG_CHANNELS], 1):
+        lines_mg.append(f'咪咕体育-{i:02d} 1080P,{r["url"]}')
+    if lines_mg:
+        out.append("咪咕体育,#genre#")
+        out.extend(lines_mg)
+        total_channels += len(lines_mg)
+        total_urls += len(lines_mg)
+
+    if total_channels < 5:
+        raise RuntimeError(f"too few verified channels: {total_channels}, abort")
 
     with open(OUTPUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out) + "\n")
-    with open(STATE, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(new_state, f, ensure_ascii=False, indent=0)
+    try:
+        collect_candidates()
+    except Exception as e:
+        print(f"[candidates] ignore error: {e}")
 
-    entry = (
-        f"- {now} (UTC+8) | 频道 {total_channels} | 线路 {total_urls} | "
-        f"上游新上位 {promoted} | 低清剔除 {lowres} | 连续失效淘汰 {dropped}\n"
-    )
+    entry = (f"- {now} (UTC+8) | 国内实测频道 {total_channels} | 线路 {total_urls} | "
+             f"央视/卫视/港澳台 {len(covered)} | quality.json {q.get('generated_at')}\n")
+    header = "# 直播源自动分析日志\n\n"
     old = ""
     if os.path.exists(LOG):
         with open(LOG, encoding="utf-8") as f:
             old = f.read()
-    header = "# 直播源自动分析日志\n\n"
     body = (old[len(header):] if old.startswith(header) else old) + entry
-    lines = body.splitlines()
-    body = "\n".join(lines[-120:]) + "\n"
     with open(LOG, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + body)
-
-    print(f"[done] channels={total_channels} urls={total_urls} promoted={promoted} "
-          f"lowres={lowres} dropped={dropped}")
+        f.write(header + "\n".join(body.splitlines()[-120:]) + "\n")
+    print(f"[done] channels={total_channels} urls={total_urls} covered={covered}")
 
 
 if __name__ == "__main__":

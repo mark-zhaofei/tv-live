@@ -1,5 +1,8 @@
 name: Update TVBox live.txt
 
+# 架构说明：海外 runner 不做任何国内线路探测或存活判定。
+# 唯一准入证据是国内网络实测产出的 quality.json（domestic_probe.py）。
+# 本 workflow 仅负责按国内实测余量生成 live.txt，并采集新候选供下轮国内实测。
 on:
   schedule:
     # 每 2 小时 UTC 整点执行 = 北京时间每 2 小时整点
@@ -19,23 +22,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure ffprobe
-        run: |
-          if ! command -v ffprobe >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          fi
-
-      - name: Analyze and update live sources
+      - name: Generate live.txt from domestic-verified quality.json
         run: python3 update.py
 
       - name: Commit changes
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add live.txt state.json UPDATE_LOG.md
+          git add live.txt candidates.txt UPDATE_LOG.md
           if git diff --cached --quiet; then
             echo "No change"
           else
-            git commit -m "chore: auto analyze & update live.txt $(date -u +%Y-%m-%dT%H:%MZ)"
+            git commit -m "chore: rebuild live.txt from domestic-verified quality.json $(date -u +%Y-%m-%dT%H:%MZ)"
             git push
           fi
