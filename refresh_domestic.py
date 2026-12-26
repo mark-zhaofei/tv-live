@@ -69,8 +69,16 @@ if p.stdout.strip():
                     '-c', 'user.email=mark-zhaofei@users.noreply.github.com',
                     'commit', '-qm', f'chore: domestic quality refresh {q["generated_at"]}'],
                    check=True, cwd=BASE)
-    # Actions 可能同时提交，先 rebase 再推送，避免定时任务因冲突失败
-    subprocess.run(['git', 'pull', '--rebase', 'origin', 'main'], check=True, cwd=BASE)
+    # Actions 可能同时提交，先 rebase 再推送；自动日志冲突采用本地版本继续
+    p = subprocess.run(['git', 'pull', '--rebase', 'origin', 'main'],
+                       capture_output=True, text=True, cwd=BASE)
+    if p.returncode != 0:
+        subprocess.run(['git', 'checkout', '--theirs', 'UPDATE_LOG.md'], cwd=BASE)
+        subprocess.run(['git', 'add', '-A'], check=True, cwd=BASE)
+        env = dict(os.environ, GIT_EDITOR='true')
+        subprocess.run(['git', '-c', 'user.name=mark-zhaofei',
+                        '-c', 'user.email=mark-zhaofei@users.noreply.github.com',
+                        'rebase', '--continue'], env=env, check=True, cwd=BASE)
     subprocess.run(['git', 'push', 'origin', 'main'], check=True, cwd=BASE)
     print('[refresh] pushed', len(good), 'verified URLs', flush=True)
 else:
